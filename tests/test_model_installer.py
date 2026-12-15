@@ -11,11 +11,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.voice import model_installer as mi
 from app.voice.model_installer import (
     ModelFileInfo,
     ModelInfo,
     ModelInstaller,
     fetch_model_info,
+    incomplete_reason,
 )
 
 FAKE_HF_RESPONSE = {
@@ -117,7 +119,9 @@ def _fake_content_for(file_info: ModelFileInfo) -> bytes:
 def _fixture_model_info(tmp_path) -> ModelInfo:
     files = [
         ModelFileInfo(name="config.json", size=10),
-        ModelFileInfo(name="model.bin", size=40, sha256=None),  # sha256 set below per-test
+        # A complete listing: model.bin always carries a checksum. Tests that
+        # need other model.bin bytes replace this entry.
+        ModelFileInfo(name="model.bin", size=40, sha256=hashlib.sha256(b"x" * 40).hexdigest()),
         ModelFileInfo(name="tokenizer.json", size=15),
         ModelFileInfo(name="vocabulary.txt", size=20),
     ]
@@ -284,3 +288,204 @@ def test_cancel_sets_the_event():
     assert installer._cancel_event.is_set() is False
     installer.cancel()
     assert installer._cancel_event.is_set() is True
+
+
+# ---------------------------------------------------------------------------
+# Incomplete listings, revision pinning, and never losing an installed model
+# ---------------------------------------------------------------------------
+
+def _good_content(info):
+    return {
+        "config.json": b"x" * info.files[0].size,
+        "model.bin": b"x" * 40,
+        "tokenizer.json": b"x" * info.files[2].size,
+        "vocabulary.txt": b"x" * info.files[3].size,
+    }
+
+
+def _no_download(*args, **kwargs):
+    raise AssertionError("nothing may be downloaded for an incomplete listing")
+
+
+def test_listing_missing_a_required_file_installs_nothing(tmp_path):
+    installer = ModelInstaller()
+    info = _fixture_model_info(tmp_path)
+    info.files = [f for f in info.files if f.name != "tokenizer.json"]
+
+    with patch("app.voice.model_installer.fetch_model_info", return_value=info):
+        with patch("httpx.stream", side_effect=_no_download):
+            installer._run()
+
+    state = installer.state()
+    assert state.status == "error"
+    assert "tokenizer.json" in state.message
+    assert "nothing was downloaded or installed" in state.message
+    assert not (tmp_path / "installed").exists()
+
+
+def test_listing_without_model_bin_checksum_installs_nothing(tmp_path):
+    installer = ModelInstaller()
+    info = _fixture_model_info(tmp_path)
+    info.files[1] = ModelFileInfo(name="model.bin", size=40, sha256=None)
+
+    with patch("app.voice.model_installer.fetch_model_info", return_value=info):
+        with patch("httpx.stream", side_effect=_no_download):
+            installer._run()
+
+    state = installer.state()
+    assert state.status == "error"
+    assert "checksum" in state.message
+    assert not (tmp_path / "installed").exists()
+
+
+@pytest.mark.parametrize("mutate,expected", [
+    (lambda files: files.append(ModelFileInfo(name="config.json", size=10)), "more than once"),
+    (lambda files: files.__setitem__(0, ModelFileInfo(name="config.json", size=0)), "no usable size"),
+    (lambda files: files.__setitem__(1, ModelFileInfo(name="model.bin", size=40, sha256="abc")), "no checksum"),
+])
+def test_incomplete_reason_names_the_problem(tmp_path, mutate, expected):
+    info = _fixture_model_info(tmp_path)
+    assert incomplete_reason(info) is None
+    mutate(info.files)
+    assert expected in incomplete_reason(info)
+
+
+def test_fetch_model_info_pins_the_commit_the_listing_describes():
+    response = dict(FAKE_HF_RESPONSE, sha="a" * 40)
+    with patch("httpx.get", return_value=_mock_get_response(response)):
+        assert fetch_model_info().revision == "a" * 40
+
+
+@pytest.mark.parametrize("sha", [None, "", "main", "../../evil", "A" * 39, "g" * 40])
+def test_fetch_model_info_ignores_a_revision_that_is_not_a_commit_id(sha):
+    response = dict(FAKE_HF_RESPONSE)
+    if sha is not None:
+        response["sha"] = sha
+    with patch("httpx.get", return_value=_mock_get_response(response)):
+        assert fetch_model_info().revision == "main"
+
+
+def test_downloads_use_the_pinned_revision(tmp_path):
+    installer = ModelInstaller()
+    info = _fixture_model_info(tmp_path)
+    info.revision = "b" * 40
+    requested = []
+    content = _good_content(info)
+
+    def _stream(method, url, **kwargs):
+        requested.append(url)
+        response = MagicMock()
+        response.raise_for_status = MagicMock()
+        response.iter_bytes = MagicMock(return_value=iter([content[url.rsplit("/", 1)[-1]]]))
+
+        @contextmanager
+        def _cm():
+            yield response
+        return _cm()
+
+    with patch("app.voice.model_installer.fetch_model_info", return_value=info):
+        with patch("httpx.stream", side_effect=_stream):
+            installer._run()
+
+    assert installer.state().status == "complete"
+    assert requested and all(f"/resolve/{'b' * 40}/" in url for url in requested)
+
+
+def test_successful_install_replaces_an_existing_model_and_leaves_no_staging(tmp_path):
+    dest = tmp_path / "installed"
+    dest.mkdir()
+    (dest / "model.bin").write_bytes(b"OLD")
+    installer = ModelInstaller()
+    info = _fixture_model_info(tmp_path)
+
+    with patch("app.voice.model_installer.fetch_model_info", return_value=info):
+        with _fake_stream(_good_content(info)):
+            installer._run()
+
+    assert installer.state().status == "complete"
+    assert (dest / "model.bin").read_bytes() == b"x" * 40
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["installed"]
+
+
+def test_failed_promotion_keeps_the_existing_model(tmp_path, monkeypatch):
+    dest = tmp_path / "installed"
+    dest.mkdir()
+    (dest / "model.bin").write_bytes(b"OLD")
+    installer = ModelInstaller()
+    info = _fixture_model_info(tmp_path)
+    real_replace = mi.os.replace
+
+    def _replace(src, dst):
+        # Moving the old model aside works; moving the new one in fails.
+        if ".staging-" in str(src):
+            raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(mi.os, "replace", _replace)
+    with patch("app.voice.model_installer.fetch_model_info", return_value=info):
+        with _fake_stream(_good_content(info)):
+            installer._run()
+
+    assert installer.state().status == "error"
+    assert (dest / "model.bin").read_bytes() == b"OLD"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["installed"]
+
+
+def test_failed_download_keeps_the_existing_model(tmp_path):
+    dest = tmp_path / "installed"
+    dest.mkdir()
+    (dest / "model.bin").write_bytes(b"OLD")
+    installer = ModelInstaller()
+    info = _fixture_model_info(tmp_path)
+    info.files[1] = ModelFileInfo(name="model.bin", size=40, sha256="0" * 64)  # never matches
+
+    with patch("app.voice.model_installer.fetch_model_info", return_value=info):
+        with _fake_stream(_good_content(info)):
+            installer._run()
+
+    assert installer.state().status == "error"
+    assert (dest / "model.bin").read_bytes() == b"OLD"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["installed"]
+
+
+def test_cancel_after_the_last_file_promotes_nothing(tmp_path):
+    dest = tmp_path / "installed"
+    dest.mkdir()
+    (dest / "model.bin").write_bytes(b"OLD")
+    installer = ModelInstaller()
+    info = _fixture_model_info(tmp_path)
+    real_verify = installer._verify_file
+
+    def _verify_then_cancel(target, file_info, hasher):
+        ok = real_verify(target, file_info, hasher)
+        if file_info.name == info.files[-1].name:
+            installer.cancel()
+        return ok
+
+    with patch.object(installer, "_verify_file", side_effect=_verify_then_cancel):
+        with patch("app.voice.model_installer.fetch_model_info", return_value=info):
+            with _fake_stream(_good_content(info)):
+                installer._run()
+
+    assert installer.state().status == "cancelled"
+    assert (dest / "model.bin").read_bytes() == b"OLD"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["installed"]
+
+
+def test_install_failure_log_carries_no_path_or_traceback(tmp_path, caplog):
+    installer = ModelInstaller()
+    info = _fixture_model_info(tmp_path)
+    secret_dir = str(tmp_path)
+
+    def _boom(*args, **kwargs):
+        raise OSError(f"cannot write {secret_dir}/installed/model.bin")
+
+    with caplog.at_level("DEBUG", logger="jarvis.voice.model_installer"):
+        with patch("app.voice.model_installer.fetch_model_info", return_value=info):
+            with patch("httpx.stream", side_effect=_boom):
+                installer._run()
+
+    assert installer.state().status == "error"
+    for record in caplog.records:
+        assert record.exc_info is None
+        assert secret_dir not in record.getMessage()

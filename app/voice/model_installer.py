@@ -14,6 +14,19 @@ their integrity check is a downloaded-byte-count match instead of a
 SHA256 — stated plainly here rather than silently treating all four
 files as equally verified.
 
+What is downloaded is pinned to the exact repository revision the
+listing described (`ModelInfo.revision`), so the checksums shown before
+the download and the files fetched cannot come from two different
+commits. A listing that does not name every required file, or names
+model.bin without a checksum, installs nothing: an incomplete model
+directory reported as "complete" is a speech feature that can never
+work and no action that could fix it.
+
+Nothing already installed is removed until its replacement is complete
+and verified. The download is staged next to the destination, on the
+same filesystem, and promoted by rename; a model that was already there
+is moved aside first and put back if the promotion fails.
+
 Runs as a background thread with cooperative cancellation and a polled
 progress object — the same "an external call must never block or be
 allowed to silently outlive the request that started it" shape already
@@ -23,6 +36,8 @@ app/core/credentials.py).
 """
 
 import hashlib
+import os
+import re
 import shutil
 import tempfile
 import threading
@@ -33,12 +48,21 @@ from typing import List, Optional
 import httpx
 
 from app.core.app_paths import models_dir
+from app.core.safe_traceback import describe
 from app.logging_config import get_logger
 
 logger = get_logger("voice.model_installer")
 
 HF_API_URL = "https://huggingface.co/api/models/{repo}?blobs=true"
-HF_RESOLVE_URL = "https://huggingface.co/{repo}/resolve/main/{filename}"
+HF_RESOLVE_URL = "https://huggingface.co/{repo}/resolve/{revision}/{filename}"
+# A commit id as Hugging Face reports it. Anything else falls back to the
+# branch name, which is what this module always used — never to a value
+# taken from the response without checking its shape, because it becomes
+# part of a URL.
+_REVISION = re.compile(r"^[0-9a-f]{40}$")
+DEFAULT_REVISION = "main"
+# The one file whose integrity is checked by content rather than by size.
+HASHED_FILE = "model.bin"
 
 MODEL_REPO = "Systran/faster-whisper-tiny"
 MODEL_DISPLAY_NAME = "Whisper tiny (multilingual, CTranslate2)"
@@ -84,6 +108,27 @@ class ModelInfo:
     language_note: str
     files: List[ModelFileInfo]
     total_size: int
+    revision: str = DEFAULT_REVISION
+
+
+def incomplete_reason(info: ModelInfo) -> Optional[str]:
+    """Why *info* is not a complete, checkable description of the model,
+    or None. Checked before a byte is downloaded."""
+    names = [f.name for f in info.files]
+    missing = [name for name in REQUIRED_FILES if name not in names]
+    if missing:
+        return f"the listing does not include {', '.join(missing)}"
+    if len(names) != len(set(names)):
+        return "the listing names a file more than once"
+    for file_info in info.files:
+        if not isinstance(file_info.size, int) or file_info.size <= 0:
+            return f"the listing gives no usable size for {file_info.name}"
+    hashed = next(f for f in info.files if f.name == HASHED_FILE)
+    if not hashed.sha256 or not re.fullmatch(r"[0-9a-f]{64}", hashed.sha256):
+        return f"the listing gives no checksum for {HASHED_FILE}"
+    if info.revision != DEFAULT_REVISION and not _REVISION.match(info.revision):
+        return "the listing names an unrecognised revision"
+    return None
 
 
 def fetch_model_info(timeout_seconds: float = 10.0) -> ModelInfo:
@@ -107,6 +152,7 @@ def fetch_model_info(timeout_seconds: float = 10.0) -> ModelInfo:
         )
 
     files = [by_name[name] for name in REQUIRED_FILES if name in by_name]
+    revision = str(data.get("sha") or "").lower()
     return ModelInfo(
         repo=MODEL_REPO,
         display_name=MODEL_DISPLAY_NAME,
@@ -116,6 +162,7 @@ def fetch_model_info(timeout_seconds: float = 10.0) -> ModelInfo:
         language_note=LANGUAGE_NOTE,
         files=files,
         total_size=sum(f.size for f in files),
+        revision=revision if _REVISION.match(revision) else DEFAULT_REVISION,
     )
 
 
@@ -174,23 +221,41 @@ class ModelInstaller:
         try:
             info = fetch_model_info()
         except Exception as exc:
-            logger.warning("Could not fetch speech model info: %s", type(exc).__name__, exc_info=True)
+            logger.warning("Could not fetch speech model info. %s", describe(exc))
             self._set_state(status="error", message="Could not reach Hugging Face to check the model. Check your connection and try again.")
+            return
+
+        problem = incomplete_reason(info)
+        if problem is not None:
+            logger.warning("Speech model listing refused: %s.", problem)
+            self._set_state(
+                status="error",
+                message=f"Hugging Face's description of the model was incomplete ({problem}), "
+                        "so nothing was downloaded or installed. Try again later.",
+            )
             return
 
         self._set_state(status="downloading", bytes_total=info.total_size, bytes_downloaded=0)
         downloaded_so_far = 0
-        tmp_dir = Path(tempfile.mkdtemp(prefix="jarvis_model_dl_"))
+        dest_dir = Path(info.destination)
+        staging: Optional[Path] = None
 
         try:
+            dest_dir.parent.mkdir(parents=True, exist_ok=True)
+            # Staged beside the destination so promotion is a rename on one
+            # filesystem, never a copy that can be interrupted halfway.
+            staging = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.staging-", dir=dest_dir.parent))
+
             for file_info in info.files:
                 if self._cancelled():
                     return
 
                 self._set_state(current_file=file_info.name)
-                target = tmp_dir / file_info.name
+                target = staging / file_info.name
                 hasher = hashlib.sha256()
-                url = HF_RESOLVE_URL.format(repo=info.repo, filename=file_info.name)
+                url = HF_RESOLVE_URL.format(
+                    repo=info.repo, revision=info.revision, filename=file_info.name,
+                )
 
                 with httpx.stream("GET", url, timeout=30.0, follow_redirects=True) as response:
                     response.raise_for_status()
@@ -206,22 +271,43 @@ class ModelInstaller:
                 if not self._verify_file(target, file_info, hasher):
                     return
 
+            # A cancel pressed while the last file was verifying is still a
+            # cancel: nothing is promoted after it.
+            if self._cancelled():
+                return
+
             self._set_state(status="installing", message="Installing…")
-            dest_dir = Path(info.destination)
-            dest_dir.parent.mkdir(parents=True, exist_ok=True)
-            if dest_dir.exists():
-                shutil.rmtree(dest_dir)
-            shutil.move(str(tmp_dir), str(dest_dir))
+            self._promote(staging, dest_dir)
+            staging = None
 
             self._set_state(status="complete", message=f"Speech model installed at {dest_dir}.")
-            logger.info("Speech model installed at %s", dest_dir)
+            logger.info("Speech model installed (revision %s).", info.revision[:12])
 
         except Exception as exc:
-            logger.warning("Speech model install failed: %s", type(exc).__name__, exc_info=True)
+            logger.warning("Speech model install failed. %s", describe(exc))
             self._set_state(status="error", message="Download failed. Check your connection and try again.")
         finally:
-            if tmp_dir.exists():
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+            if staging is not None and staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+
+    @staticmethod
+    def _promote(staging: Path, dest_dir: Path) -> None:
+        """Put the verified download in place without ever leaving the
+        destination empty or half-written. An existing model is moved
+        aside, not deleted, until the new one is in place; if the move in
+        fails, it is put back and the failure propagates."""
+        if not dest_dir.exists():
+            os.replace(staging, dest_dir)
+            return
+        previous = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.previous-", dir=dest_dir.parent))
+        previous.rmdir()  # only the unique name is wanted; os.replace needs it absent
+        os.replace(dest_dir, previous)
+        try:
+            os.replace(staging, dest_dir)
+        except Exception:
+            os.replace(previous, dest_dir)
+            raise
+        shutil.rmtree(previous, ignore_errors=True)
 
     def _verify_file(self, target: Path, file_info: ModelFileInfo, hasher) -> bool:
         self._set_state(status="verifying", message=f"Verifying {file_info.name}…")

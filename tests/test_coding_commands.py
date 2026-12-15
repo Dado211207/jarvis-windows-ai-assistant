@@ -81,10 +81,10 @@ def test_an_empty_argv_is_refused():
 
 @pytest.mark.parametrize("argv", [
     ["git", "status"],
-    ["git", "diff"],
+    ["git", "diff", "--stat"],
     ["git", "log", "-5"],
     ["git", "branch"],
-    ["git", "show", "HEAD"],
+    ["git", "show", "--stat", "HEAD"],
 ])
 def test_read_only_git_runs_without_asking(argv):
     assert tier(argv) is CommandTier.AUTO
@@ -227,3 +227,190 @@ def test_every_blocked_program_is_actually_blocked():
     """The published list and the enforced set must be the same thing."""
     for program in commands.BLOCKED_PROGRAMS:
         assert tier([program, "--version"]) is CommandTier.BLOCKED, program
+
+
+# ---------------------------------------------------------------------------
+# Reads that were not reads
+#
+# Each of these was classified AUTO — run without asking — while writing a
+# file, creating a branch, running a project script, reaching the network
+# or printing a protected file. The tier is decided before the model's
+# command runs, so a wrong AUTO is a command the user never saw.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("argv", [
+    ["git", "branch", "feature-x"],
+    ["git", "branch", "feature-x", "HEAD~1"],
+    ["git", "branch", "-c", "main", "copy"],
+    ["git", "branch", "--copy", "main", "copy"],
+    ["git", "branch", "--track", "x", "origin/x"],
+    ["git", "branch", "--edit-description"],
+    ["git", "branch", "--unset-upstream"],
+])
+def test_git_branch_that_creates_or_changes_a_branch_asks(argv):
+    assert tier(argv) is CommandTier.APPROVAL, " ".join(argv)
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "branch", "-C", "main", "other"],
+    ["git", "branch", "-M", "main", "other"],
+    ["git", "branch", "--set-upstream-to=origin/main"],
+])
+def test_git_branch_that_overwrites_or_renames_is_blocked(argv):
+    assert tier(argv) is CommandTier.BLOCKED, " ".join(argv)
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "branch"],
+    ["git", "branch", "-a"],
+    ["git", "branch", "-vv"],
+    ["git", "branch", "--show-current"],
+    ["git", "branch", "--list", "feat/*"],
+    ["git", "branch", "--contains", "HEAD"],
+    ["git", "branch", "--merged", "main"],
+    ["git", "branch", "--sort=-committerdate"],
+    ["git", "remote", "-v"],
+    ["git", "remote", "show", "-n", "origin"],
+    ["git", "config", "--get", "user.name"],
+    ["git", "symbolic-ref", "HEAD"],
+    ["git", "show", "HEAD:src/main.py"],
+    ["git", "diff", "--stat"],
+])
+def test_genuine_git_reads_stay_automatic(argv):
+    assert tier(argv) is CommandTier.AUTO, " ".join(argv)
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "diff", "--output=notes.txt"],
+    ["git", "diff", "--output", "notes.txt"],
+    ["git", "log", "-p", "--output=x"],
+    ["git", "show", "--ext-diff", "HEAD"],
+    ["git", "diff", "--textconv"],
+    ["git", "diff", "--no-index", "a.txt", "b.txt"],
+    ["git", "config", "--edit"],
+    ["git", "config", "-e"],
+    ["git", "config", "edit"],
+    ["git", "config", "set", "core.editor", "vim"],
+    ["git", "symbolic-ref", "HEAD", "refs/heads/other"],
+    ["git", "symbolic-ref", "--delete", "HEAD"],
+    ["git", "remote", "show", "origin"],
+])
+def test_git_reads_with_a_writing_or_external_option_ask(argv):
+    assert tier(argv) is CommandTier.APPROVAL, " ".join(argv)
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "remote", "update"],
+    ["git", "show", "HEAD:.env"],
+    ["git", "show", "HEAD:config/.env.production"],
+    ["git", "cat-file", "-p", "main:id_rsa"],
+    ["git", "diff", "HEAD~1", "--", ".env"],
+    ["git", "log", "-p", "--", "secrets/server.pem"],
+])
+def test_git_that_fetches_or_prints_a_protected_file_is_blocked(argv):
+    assert tier(argv) is CommandTier.BLOCKED, " ".join(argv)
+
+
+@pytest.mark.parametrize("argv", [
+    ["python", "build.py", "--version"],
+    ["node", "script.js", "-v"],
+    ["python", "-m", "http.server", "--help"],
+    ["pytest", "tests", "--version"],
+])
+def test_a_trailing_version_flag_does_not_make_a_script_automatic(argv):
+    assert tier(argv) is CommandTier.APPROVAL, " ".join(argv)
+
+
+@pytest.mark.parametrize("argv", [
+    ["node", "--version"],
+    ["python", "-V"],
+    ["npm", "--version"],
+])
+def test_a_bare_version_query_stays_automatic(argv):
+    assert tier(argv) is CommandTier.AUTO, " ".join(argv)
+
+
+@pytest.mark.parametrize("argv", [
+    ["npm", "view", "left-pad"],
+    ["npm", "show", "left-pad"],
+    ["npm", "outdated"],
+    ["pnpm", "outdated"],
+    ["pip", "list", "--outdated"],
+    ["pip", "list", "-o"],
+    ["npm", "ls", "--registry", "https://registry.example.test"],
+])
+def test_package_queries_that_reach_the_registry_ask(argv):
+    verdict = classify(argv)
+    assert verdict.tier is CommandTier.APPROVAL, " ".join(argv)
+
+
+@pytest.mark.parametrize("argv", [
+    ["npm", "ls"],
+    ["npm", "why", "react"],
+    ["pip", "list"],
+    ["pip", "show", "requests"],
+])
+def test_local_package_queries_stay_automatic(argv):
+    assert tier(argv) is CommandTier.AUTO, " ".join(argv)
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "config", "--file", "../../.aws/credentials", "--list"],
+    ["git", "config", "-f", "x.ini", "--list"],
+    ["git", "config", "user.name", "Someone"],
+])
+def test_git_config_that_reads_by_path_or_writes_asks(argv):
+    assert tier(argv) is CommandTier.APPROVAL, " ".join(argv)
+
+
+# A whole-repository diff prints every changed file, a tracked .env among
+# them; Git knows nothing about the protected-path engine. git_inspect's
+# diff leaves protected files out, so the automatic path stays available.
+@pytest.mark.parametrize("argv", [
+    ["git", "diff"],
+    ["git", "diff", "HEAD~1"],
+    ["git", "diff", "--cached"],
+    ["git", "diff", "--", "."],
+    ["git", "diff", "--", "config/"],
+    ["git", "diff", "--", "config"],
+    ["git", "diff", "--", "*.py"],
+    ["git", "diff", "src/app.py"],  # no `--`: cannot tell a path from a revision
+    ["git", "show"],
+    ["git", "show", "HEAD"],
+    ["git", "show", "HEAD~2"],
+    ["git", "log", "-p"],
+    ["git", "log", "--patch", "-3"],
+])
+def test_a_git_read_that_prints_every_file_asks(argv):
+    verdict = classify(argv)
+    assert verdict.tier is CommandTier.APPROVAL
+    assert verdict.disclosure.get("may_show_protected") is True
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "diff", "--", "src/app.py"],
+    ["git", "diff", "HEAD~1", "--", "src/app.py", "tests/test_app.py"],
+    ["git", "diff", "--cached", "--", "./README.md"],
+    ["git", "show", "HEAD:src/main.py"],
+    ["git", "log", "-p", "--follow", "--", "src/app.py"],
+    ["git", "diff", "--name-only"],
+    ["git", "diff", "--name-status", "HEAD~3"],
+    ["git", "diff", "--stat=120"],
+    ["git", "show", "-s", "HEAD"],
+    ["git", "show", "--no-patch", "--format=%H", "HEAD"],
+    ["git", "log", "--oneline", "-20"],
+    ["git", "log", "-S", "token"],
+    ["git", "blame", "src/app.py"],
+    ["git", "log", "-L", "1,5:src/app.py"],
+])
+def test_a_git_read_limited_to_named_files_or_names_stays_automatic(argv):
+    assert tier(argv) is CommandTier.AUTO
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "log", "-L1,5:.env"],
+    ["git", "log", "-L", "1,5:.env"],
+    ["git", "log", "-L", ":main:config/.env.local"],
+])
+def test_a_line_range_on_a_protected_file_is_blocked(argv):
+    assert tier(argv) is CommandTier.BLOCKED
