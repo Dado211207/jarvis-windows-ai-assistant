@@ -17,6 +17,7 @@ parameter through which a file's contents could arrive.
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.core.app_paths import data_dir
+from app.core.preferences import _replace_atomically
 from app.core.redaction import redact_message
 from app.logging_config import get_logger
 
@@ -91,15 +93,39 @@ def _tasks_path() -> Optional[Path]:
         return None
 
 
+#: Every read of the history file and every read-modify-write of it runs
+#: under this lock.
+#:
+#: A coding task runs on a background thread and saves a step at a time,
+#: while HTTP requests read the same file to show progress. Without the
+#: lock two things went wrong:
+#:
+#: - On Windows, `replace` fails while a reader holds the file open, and a
+#:   reader that opens it while it is being replaced fails too. The read
+#:   was then treated as an empty history, so a running task looked as if
+#:   it did not exist (`test_a_planned_task_can_start_successfully_through_
+#:   the_http_boundary` on the Windows runner, PR #24).
+#: - Two writers could each read, change and write the whole list, and the
+#:   second silently dropped the first one's change. A read that failed
+#:   and returned [] made that worse: the next save wrote back a history
+#:   with every other task missing.
+#:
+#: Re-entrant, because `save` calls `_save_raw` while already holding it.
+#: Only `shutil.rmtree` of a task's own backup and export folders runs
+#: under it beyond file I/O, and neither reaches back into this module.
+_history_lock = threading.RLock()
+
+
 def _load_raw() -> List[dict]:
     path = _tasks_path()
-    if path is None or not path.is_file():
-        return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        logger.warning("The coding task history could not be read; treating it as empty.")
-        return []
+    with _history_lock:
+        if path is None or not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logger.warning("The coding task history could not be read; treating it as empty.")
+            return []
     return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
 
 
@@ -107,23 +133,26 @@ def _save_raw(entries: List[dict]) -> bool:
     path = _tasks_path()
     if path is None:
         return False
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        retained = entries[-MAX_TASKS_KEPT:]
-        pruned = entries[:-MAX_TASKS_KEPT] if len(entries) > MAX_TASKS_KEPT else []
-        temp = path.with_suffix(".json.tmp")
-        temp.write_text(json.dumps(retained, indent=2), encoding="utf-8")
-        temp.replace(path)
-        if pruned:
-            from app.coding import delivery, undo
-            for entry in pruned:
-                task_id = str(entry.get("id") or "")
-                undo.purge_task(task_id)
-                delivery.purge_task(task_id)
-        return True
-    except OSError:
-        logger.warning("Could not write the coding task history.", exc_info=True)
-        return False
+    with _history_lock:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            retained = entries[-MAX_TASKS_KEPT:]
+            pruned = entries[:-MAX_TASKS_KEPT] if len(entries) > MAX_TASKS_KEPT else []
+            temp = path.with_suffix(".json.tmp")
+            temp.write_text(json.dumps(retained, indent=2), encoding="utf-8")
+            # Another process (the uninstaller, an antivirus scan) can still
+            # hold the file for a moment; a short bounded retry covers that.
+            _replace_atomically(temp, path)
+            if pruned:
+                from app.coding import delivery, undo
+                for entry in pruned:
+                    task_id = str(entry.get("id") or "")
+                    undo.purge_task(task_id)
+                    delivery.purge_task(task_id)
+            return True
+        except OSError:
+            logger.warning("Could not write the coding task history.", exc_info=True)
+            return False
 
 
 def _coerce(entry: dict) -> Optional[TaskRecord]:
@@ -184,23 +213,25 @@ def create(project_id: str, request: str) -> TaskRecord:
         created_at=time.time(),
         updated_at=time.time(),
     )
-    entries = _load_raw()
-    entries.append(record.as_dict())
-    _save_raw(entries)
+    with _history_lock:
+        entries = _load_raw()
+        entries.append(record.as_dict())
+        _save_raw(entries)
     return record
 
 
 def save(record: TaskRecord) -> None:
     record.updated_at = time.time()
     record.steps = record.steps[-MAX_STEPS_KEPT:]
-    entries = _load_raw()
-    for index, entry in enumerate(entries):
-        if entry.get("id") == record.id:
-            entries[index] = record.as_dict()
-            break
-    else:
-        entries.append(record.as_dict())
-    _save_raw(entries)
+    with _history_lock:
+        entries = _load_raw()
+        for index, entry in enumerate(entries):
+            if entry.get("id") == record.id:
+                entries[index] = record.as_dict()
+                break
+        else:
+            entries.append(record.as_dict())
+        _save_raw(entries)
 
 
 def append_step(
@@ -251,12 +282,13 @@ def set_state(record: TaskRecord, state: TaskState, result: Optional[Dict[str, A
 
 
 def delete(task_id: str) -> bool:
-    entries = _load_raw()
-    remaining = [e for e in entries if e.get("id") != task_id]
-    if len(remaining) == len(entries):
-        return False
-    if not _save_raw(remaining):
-        return False
+    with _history_lock:
+        entries = _load_raw()
+        remaining = [e for e in entries if e.get("id") != task_id]
+        if len(remaining) == len(entries):
+            return False
+        if not _save_raw(remaining):
+            return False
     from app.coding import delivery, undo
     undo.purge_task(task_id)
     delivery.purge_task(task_id)
@@ -264,14 +296,16 @@ def delete(task_id: str) -> bool:
 
 
 def clear(project_id: str = "") -> int:
-    entries = _load_raw()
-    if project_id:
-        remaining = [e for e in entries if e.get("project_id") != project_id]
-    else:
-        remaining = []
-    removed_entries = [entry for entry in entries if entry not in remaining]
-    removed = len(removed_entries)
-    if _save_raw(remaining):
+    with _history_lock:
+        entries = _load_raw()
+        if project_id:
+            remaining = [e for e in entries if e.get("project_id") != project_id]
+        else:
+            remaining = []
+        removed_entries = [entry for entry in entries if entry not in remaining]
+        removed = len(removed_entries)
+        saved = _save_raw(remaining)
+    if saved:
         from app.coding import delivery, undo
         for entry in removed_entries:
             task_id = str(entry.get("id") or "")
@@ -296,17 +330,18 @@ def interrupted_tasks() -> List[TaskRecord]:
 
 def mark_interrupted_on_startup() -> int:
     """Called once at startup. Returns how many were reclassified."""
-    entries = _load_raw()
-    changed = 0
     live = {TaskState.RUNNING.value, TaskState.AWAITING_APPROVAL.value,
             TaskState.AWAITING_PLAN_APPROVAL.value, TaskState.PLANNING.value}
-    for entry in entries:
-        if entry.get("state") in live:
-            entry["state"] = TaskState.INTERRUPTED.value
-            entry["updated_at"] = time.time()
-            changed += 1
-    if changed:
-        _save_raw(entries)
+    with _history_lock:
+        entries = _load_raw()
+        changed = 0
+        for entry in entries:
+            if entry.get("state") in live:
+                entry["state"] = TaskState.INTERRUPTED.value
+                entry["updated_at"] = time.time()
+                changed += 1
+        if changed:
+            _save_raw(entries)
         logger.info("%d interrupted coding task(s) found at startup.", changed)
     return changed
 
