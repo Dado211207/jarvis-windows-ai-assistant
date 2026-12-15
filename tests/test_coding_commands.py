@@ -81,10 +81,10 @@ def test_an_empty_argv_is_refused():
 
 @pytest.mark.parametrize("argv", [
     ["git", "status"],
-    ["git", "diff"],
+    ["git", "diff", "--stat"],
     ["git", "log", "-5"],
     ["git", "branch"],
-    ["git", "show", "HEAD"],
+    ["git", "show", "--stat", "HEAD"],
 ])
 def test_read_only_git_runs_without_asking(argv):
     assert tier(argv) is CommandTier.AUTO
@@ -361,3 +361,56 @@ def test_local_package_queries_stay_automatic(argv):
 ])
 def test_git_config_that_reads_by_path_or_writes_asks(argv):
     assert tier(argv) is CommandTier.APPROVAL, " ".join(argv)
+
+
+# A whole-repository diff prints every changed file, a tracked .env among
+# them; Git knows nothing about the protected-path engine. git_inspect's
+# diff leaves protected files out, so the automatic path stays available.
+@pytest.mark.parametrize("argv", [
+    ["git", "diff"],
+    ["git", "diff", "HEAD~1"],
+    ["git", "diff", "--cached"],
+    ["git", "diff", "--", "."],
+    ["git", "diff", "--", "config/"],
+    ["git", "diff", "--", "config"],
+    ["git", "diff", "--", "*.py"],
+    ["git", "diff", "src/app.py"],  # no `--`: cannot tell a path from a revision
+    ["git", "show"],
+    ["git", "show", "HEAD"],
+    ["git", "show", "HEAD~2"],
+    ["git", "log", "-p"],
+    ["git", "log", "--patch", "-3"],
+])
+def test_a_git_read_that_prints_every_file_asks(argv):
+    verdict = classify(argv)
+    assert verdict.tier is CommandTier.APPROVAL
+    assert verdict.disclosure.get("may_show_protected") is True
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "diff", "--", "src/app.py"],
+    ["git", "diff", "HEAD~1", "--", "src/app.py", "tests/test_app.py"],
+    ["git", "diff", "--cached", "--", "./README.md"],
+    ["git", "show", "HEAD:src/main.py"],
+    ["git", "log", "-p", "--follow", "--", "src/app.py"],
+    ["git", "diff", "--name-only"],
+    ["git", "diff", "--name-status", "HEAD~3"],
+    ["git", "diff", "--stat=120"],
+    ["git", "show", "-s", "HEAD"],
+    ["git", "show", "--no-patch", "--format=%H", "HEAD"],
+    ["git", "log", "--oneline", "-20"],
+    ["git", "log", "-S", "token"],
+    ["git", "blame", "src/app.py"],
+    ["git", "log", "-L", "1,5:src/app.py"],
+])
+def test_a_git_read_limited_to_named_files_or_names_stays_automatic(argv):
+    assert tier(argv) is CommandTier.AUTO
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "log", "-L1,5:.env"],
+    ["git", "log", "-L", "1,5:.env"],
+    ["git", "log", "-L", ":main:config/.env.local"],
+])
+def test_a_line_range_on_a_protected_file_is_blocked(argv):
+    assert tier(argv) is CommandTier.BLOCKED

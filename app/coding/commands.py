@@ -430,9 +430,17 @@ def _protected_argument(args: Sequence[str]) -> Optional[str]:
     that: the output goes to the model, the task record and the screen.
     """
     for raw in args:
-        if not raw or raw.startswith("-"):
+        if not raw:
             continue
-        candidate = raw.split(":", 1)[1] if ":" in raw else raw
+        if raw.startswith("-"):
+            # `git log -L1,5:.env` prints lines of the named file; the
+            # range and the path arrive glued to the option.
+            if not (raw.startswith("-L") and len(raw) > 2):
+                continue
+            raw_path = raw[2:]
+        else:
+            raw_path = raw
+        candidate = raw_path.split(":", 1)[1] if ":" in raw_path else raw_path
         candidate = candidate.replace("\\", "/").strip()
         while candidate.startswith("./"):
             candidate = candidate[2:]
@@ -441,6 +449,70 @@ def _protected_argument(args: Sequence[str]) -> Optional[str]:
         if is_protected(PurePosixPath(candidate)) is not None:
             return raw
     return None
+
+
+# Options that limit a diff-producing Git read to names and counts, so
+# no file content is printed.
+GIT_NAMES_ONLY_OPTIONS = frozenset({
+    "--stat", "--shortstat", "--numstat", "--dirstat", "--name-only",
+    "--name-status", "--summary", "--quiet", "--exit-code", "--no-patch",
+    "-s", "--compact-summary", "--raw", "--check",
+})
+# Options that make `git log` print patches.
+GIT_LOG_PATCH_OPTIONS = frozenset({
+    "-p", "-u", "--patch", "--patch-with-stat", "--patch-with-raw",
+    "--cc", "-c", "--full-diff", "--word-diff", "--color-words",
+})
+_GLOB_CHARACTERS = set("*?[")
+
+
+def _shows_file_content(subcommand: str, args: Sequence[str]) -> bool:
+    """Whether this Git read prints file contents rather than only names,
+    counts and metadata."""
+    options = [a.split("=", 1)[0] for a in args if a.startswith("-")]
+    if any(o in GIT_NAMES_ONLY_OPTIONS or o.startswith("--stat") for o in options):
+        return False
+    if subcommand in ("diff", "show"):
+        return True
+    if subcommand in ("log", "whatchanged"):
+        return any(
+            o in GIT_LOG_PATCH_OPTIONS or o.startswith("-L") or o.startswith("--word-diff")
+            for o in options
+        )
+    return False
+
+
+def _content_limited_to_named_files(args: Sequence[str]) -> bool:
+    """Whether every file this read can print is named explicitly.
+
+    `git diff` with no pathspec prints every changed file, a tracked `.env`
+    among them, and Git knows nothing about the protected-path engine. Only
+    paths after `--`, or a `<rev>:<path>`, are known to be paths rather than
+    revisions; each must name one file, not a directory, `.` or a glob,
+    because a directory can hold a protected file. Protected names were
+    already refused by `_protected_argument`.
+    """
+    if "--" in args:
+        paths = list(args[args.index("--") + 1:])
+    else:
+        paths = [a for a in args if not a.startswith("-") and ":" in a]
+        if len([a for a in args if not a.startswith("-")]) != len(paths):
+            return False
+    if not paths:
+        return False
+    for raw in paths:
+        candidate = raw.split(":", 1)[1] if ("--" not in args and ":" in raw) else raw
+        candidate = candidate.replace("\\", "/").strip()
+        while candidate.startswith("./"):
+            candidate = candidate[2:]
+        last = candidate.rstrip("/").rsplit("/", 1)[-1]
+        if (
+            not candidate or candidate.endswith("/") or candidate in (".", "..")
+            or candidate.startswith(":") or _GLOB_CHARACTERS & set(candidate)
+            or "." not in last.lstrip(".")
+        ):
+            return False
+    return True
 
 
 def _unsafe_read_option(args: Sequence[str]) -> Optional[str]:
@@ -470,6 +542,16 @@ def _read_only(subcommand: str, reason: str, args: Sequence[str]) -> Verdict:
             "or read outside the project, so it needs your approval.",
             RiskLevel.SENSITIVE,
             disclosure={"git": subcommand, "option": unsafe},
+        )
+    if _shows_file_content(subcommand, args) and not _content_limited_to_named_files(args):
+        return Verdict(
+            CommandTier.APPROVAL,
+            f"'git {subcommand}' here prints the contents of every matching file, "
+            "and a tracked protected file would be among them. Inspecting the Git "
+            "diff through Coding Workspace leaves protected files out; running "
+            "this command as written needs your approval.",
+            RiskLevel.SENSITIVE,
+            disclosure={"git": subcommand, "may_show_protected": True},
         )
     return Verdict(CommandTier.AUTO, reason, RiskLevel.READ_ONLY)
 
@@ -769,7 +851,8 @@ def describe_matrix() -> List[dict]:
             "tier": "auto",
             "label": "Automatic",
             "examples": [
-                "git status / diff / log, and listing branches",
+                "git status, log, diff --stat, and listing branches",
+                "git diff / show of named files (after --, or rev:path)",
                 "an exact command already approved in this task",
                 "tool --version (as the whole command)",
                 "npm ls / why, pip list / show",
@@ -786,6 +869,7 @@ def describe_matrix() -> List[dict]:
                 "git add / commit / config change / stash",
                 "any command reaching the network, including npm view / outdated",
                 "creating a branch, or git diff/log/show with --output or --ext-diff",
+                "git diff / show / log -p across the whole repository",
                 "any development tool not declared by the project",
                 "any program JARVIS does not recognise",
             ],
