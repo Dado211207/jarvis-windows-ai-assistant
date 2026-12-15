@@ -24,8 +24,11 @@ as a multi-tenant service.
   at runtime.
 
 **Explicitly NOT trusted, by design:**
-- Any AI provider's output (Anthropic API, or a future local model). Model
-  output is free text only — see "The LLM never executes" below.
+- Any AI provider's output (Anthropic API, or a future local model). In
+  chat, model output is free text only — see "Deterministic routing"
+  below. In Coding Workspace it is parsed into schema-checked proposals
+  that pass the command and patch policy before anything happens — see
+  "Coding Workspace" below.
 - Any web page that is not JARVIS's own dashboard, even if open in the same
   browser at the same time.
 - The network, beyond the loopback interface.
@@ -43,6 +46,7 @@ as a multi-tenant service.
 | CORS origin allowlist | `app/api/origin.py`, wired into `app/api/server.py` | Only the dashboard's own `http://127.0.0.1:<port>` / `http://localhost:<port>` origins get CORS-permitted responses. **v0.2 fix:** the previous `allow_origins=["http://127.0.0.1:*", ...]` never matched anything — Starlette's `CORSMiddleware` matches by exact string, not glob — so this check was silently inert before this milestone. |
 | WebSocket origin validation | `app/api/origin.py`, `app/api/ws.py` | Browsers do not apply CORS preflight to WebSocket handshakes, so this is enforced separately: a handshake with a *present but foreign* `Origin` header is rejected with close code 1008 before `accept()`. A *missing* Origin (non-browser tools connecting directly) is allowed, since a browser cannot forge a cross-origin WS handshake without sending a real, foreign Origin — see the docstring in `app/api/origin.py` for the full reasoning. |
 | Deterministic routing; the LLM never executes anything | `app/core/router.py`, `app/core/policy.py` | Text commands are matched against a fixed, reviewed regex table (`ROUTES`) before any AI call is made. When a command *does* fall through to the AI provider (`brain.generate_response`), the result is plain text shown to the user — there is no code path from an AI response to a tool call. Every real tool invocation goes through `policy.evaluate()`, which is driven by each tool's registered `RiskLevel`, never by anything the model said. |
+| Coding Workspace command gate | `app/coding/commands.py`, `app/coding/agent.py`, `app/coding/runner.py` | The one place model output becomes an action. The model proposes steps that must parse as one of a fixed set of schema actions; each proposed command is classified as automatic (genuine reads such as `git status` or `npm ls`), approval-required (anything that writes, installs, reaches the network, runs a project script, or prints every changed file), or blocked (shells, destructive Git verbs, reading a protected file through Git). Commands run as argument lists with `shell=False` inside the chosen folder, with output bounded and redacted. Honest scope: an **approved** command is not sandboxed — it runs with the user's privileges and can do whatever that project's code does. |
 | Five-tier risk classification + policy engine | `app/core/models.py` (`RiskLevel`), `app/core/policy.py` | READ_ONLY / REVERSIBLE auto-execute; SENSITIVE always requires explicit approval; DESTRUCTIVE and BLOCKED are always denied outright in this milestone (no destructive tool is registered at all — see CLAUDE.md's blocked-capabilities list). One function (`evaluate()`) makes this decision; it is not re-derived ad hoc elsewhere (see `app/core/router.py::_dispatch`'s docstring for the earlier duplicate-decision issue this replaced). |
 | Approval expiry + double-execution prevention | `app/core/pending_actions.py` (pre-existing, unchanged), `app/api/actions.py` | Pending approvals expire after 10 minutes. `PendingActionStore.confirm()`/`cancel()` are lock-protected; verified in this milestone under **real concurrent threads**, not just sequential double-calls — see `tests/test_concurrency.py`. |
 | Persisted action audit trail | `app/core/action_lifecycle.py`, `db/migrations.py` (`action_lifecycle` table) | Every proposed action — auto-executed, approved, or denied — gets a durable record: tool, risk, policy decision and reason, timestamps, redacted input, result, duration. A record that reaches a terminal status can never be transitioned again (`TerminalStateError`), closing off a class of "resurrect a finished action" bugs. |
@@ -52,7 +56,7 @@ as a multi-tenant service.
 | Blocked URL schemes | `app/desktop/web.py` | Only `http://` and `https://` may be opened; `file:`, `javascript:`, `data:`, `powershell:`, `cmd:`, `vbscript:`, and others are rejected. |
 | Safe path handling | `app/desktop/folders.py`, `app/desktop/notes.py` (pre-existing) | File operations are confined to specific allowed roots; see `tests/test_safe_actions.py`'s path-traversal tests. |
 | Safe error envelope | `app/core/errors.py` | Exceptions from the Anthropic SDK and from tool handlers are classified **by exception type only, never by inspecting message text**, and returned to REST/WS/rendered output as a typed `SafeError` (category + fixed safe message + a correlation ID) — never the raw exception message, stack trace, or a local path. Full detail is still logged server-side under the same correlation ID for debugging. An earlier version of this document named the previous behavior (raw `str(exc)` reaching the browser) as an open gap; that gap is closed as of this defense. Verified in `tests/test_errors.py`, `tests/test_brain.py`, `tests/test_tool_registry.py`. |
-| Bounded tool execution | `app/core/tool_registry.py` | Every tool call runs under a `ThreadPoolExecutor` with `future.result(timeout=...)`. A hang surfaces as a typed `TOOL_TIMEOUT` failure instead of blocking the request/approval pipeline indefinitely. Honest scope: Python has no safe way to force-kill a thread, so a hung handler's underlying thread is *not* killed — it is abandoned, and its eventual result is unconditionally discarded and can never mutate state after the timeout response is returned (`tests/test_tool_registry.py::test_orphaned_handler_result_is_never_observed_after_timeout`). |
+| Bounded tool execution | `app/core/tool_registry.py` | Every tool call runs under a `ThreadPoolExecutor` with `future.result(timeout=...)`. A hang surfaces as a typed `TOOL_TIMEOUT` failure instead of blocking the request/approval pipeline indefinitely. Honest scope: Python has no safe way to force-kill a thread, so a hung handler's underlying thread is *not* killed — it is abandoned. Its eventual *return value* is discarded and never reaches the caller, the audit trail or an event (`tests/test_tool_registry.py::test_orphaned_handler_result_is_never_observed_after_timeout`), but the handler itself keeps running: anything it does after the timeout — launching an app, writing a file — can still happen after the user was told the call timed out. |
 | Per-session mutation token | `app/api/session.py` | State-changing REST endpoints and the WS handshake require a server-generated session token: a `SameSite=Strict`, non-HttpOnly cookie plus an `X-JARVIS-Session-Token` header the client must echo back, compared with `secrets.compare_digest`. An earlier version of this document named the absence of this token as an open gap — without it, a non-browser local process bypassing CORS entirely could call a mutation endpoint with only a forgeable Origin header. That gap is closed as of this defense. Never logged (verified via `caplog` in `tests/test_session_integration.py`). |
 | Privacy mode | `app/core/privacy.py` | While on: new conversation turns are not persisted, `add_memory` rejects writes, `take_screenshot` refuses before ever calling `PIL.ImageGrab`. In-memory only, same reset-on-restart model as `pending_actions.py` — **this is not encryption and makes no such claim**; see "No encrypted storage" below, which still applies regardless of privacy mode's state. Verified in `tests/test_privacy.py` (19 tests) including direct proof the stored-memory path never reaches the Anthropic request payload. |
 | Push-to-talk audio is never persisted | `app/api/routes.py` (`/voice/transcribe`), `app/voice/stt.py` | Uploaded audio is written to a temp file for the duration of transcription only and deleted in a `finally` block — success or failure — before the response is returned. No raw audio is written to the repo, the database, or a log line (logs record only the transcript's character count). Verified in `tests/test_voice_stt_endpoint.py`, including the failure path. |
@@ -84,10 +88,13 @@ actually built. None of the following are true of JARVIS today:
   at-rest encryption, and no plan to silently claim otherwise; if this
   changes in a future milestone it will be documented here with what is
   actually implemented, not asserted in advance.
-- **No safe arbitrary code execution.** JARVIS does not offer a sandboxed
-  "run this code" capability at all — not safely, not unsafely. Arbitrary
-  shell/PowerShell/Python execution is on the permanently-blocked list
-  (CLAUDE.md) and there is no code path that reaches it.
+- **No sandboxed code execution.** JARVIS offers no sandboxed "run this
+  code" capability. Shells, PowerShell and arbitrary interpreter lines are
+  on the permanently-blocked list (CLAUDE.md). The exception is
+  deliberate and gated: in Coding Workspace, a project's own declared
+  scripts (tests, builds, dev servers) and package installs run **after
+  the user approves each one**, unsandboxed, with the user's privileges.
+  Approving one is trusting that project's code.
 - **No signed Windows installer.** The installer described elsewhere in
   this repository is unsigned. Windows SmartScreen and antivirus tools may
   (correctly) warn about it.
@@ -100,8 +107,9 @@ actually built. None of the following are true of JARVIS today:
   provider) can be wrong, misleading, or simply unhelpful in its free-text
   responses. Nothing about JARVIS's architecture makes model output more
   *correct* — what the architecture guarantees is narrower and different:
-  the model's output can never itself become a tool call. See "Deterministic
-  routing" above.
+  in chat, the model's output can never itself become a tool call (see
+  "Deterministic routing" above); in Coding Workspace it can only become
+  a schema-checked proposal that the command and patch policy decide on.
 - **Most tools' `verification_strategy` is descriptive, not enforced.**
   Declaring how a tool's effect *could* be verified (see each tool's
   `ToolDefinition` in `app/desktop/`) is not the same as JARVIS
@@ -125,7 +133,10 @@ script can read or forge.
 mechanism by which free text from `brain.generate_response` becomes a
 tool call — only `app/core/router.py`'s fixed `ROUTES` table maps a
 command to a tool, and that table is reviewed application code, not model
-output.
+output. In Coding Workspace the same instruction could only arrive as a
+proposed step: deleting outside the patch engine (`rm`, `del`, `git
+clean`) is blocked outright, and a deletion through the patch engine
+needs the user's approval.
 
 **Two browser tabs (or a script) submit conflicting requests for the same
 pending action at once.** `PendingActionStore.confirm()`/`cancel()` are
@@ -163,17 +174,22 @@ command.** `clear_memory` is approval-required and its preview names
 what is *not* affected. Nothing is deleted before confirmation, and
 cancelling deletes nothing — both verified against a real database.
 
-**A user wants to know whether JARVIS phones home.** It does not. The
-only outbound request the application makes is a chat message to the
-provider the user configured; there is no telemetry, no analytics, no
-crash reporting, and no update check — the "Check for updates" button
-opens a page in the browser and says so. A test walks the AST of every
-module to assert no update endpoint is contacted.
+**A user wants to know whether JARVIS phones home.** It does not. There
+is no telemetry, no analytics, no crash reporting, and no update check —
+the "Check for updates" button opens a page in the browser and says so.
+A test walks the AST of every module to assert no update endpoint is
+contacted. Outbound requests happen only for something the user started:
+a chat message to the provider they configured; speech from ElevenLabs,
+if they turned it on; a download they asked for (the speech-recognition
+model from Hugging Face, the neural voice's assets, the Ollama installer
+or a local model), each named on screen before it starts; and, in Coding
+Workspace, a package install or registry query they approved.
 
 ## Reporting a concern
 
-This is a private, single-user personal project, not a public service.
-If you (the owner) notice a gap this document doesn't already name
-honestly, treat that itself as a bug: either the code should change, or
-this document should be corrected to describe reality accurately. See
-`SECURITY.md` for the short version of this file.
+JARVIS is a single-user desktop assistant, not a hosted service, but its
+repository is public. If you notice a gap this document doesn't already
+name honestly, treat that itself as a bug: either the code should change,
+or this document should be corrected to describe reality accurately. Do
+not post the details of a security weakness publicly; `SECURITY.md` says
+how to report one.
