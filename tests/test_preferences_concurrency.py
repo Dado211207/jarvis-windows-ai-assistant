@@ -554,6 +554,40 @@ def test_every_preference_write_goes_through_the_one_serialised_entry_point():
     )
 
 
+def test_a_read_waits_for_a_write_in_progress(real_preferences):
+    """A reader in this process never holds the file open while a write
+    replaces it.
+
+    On Windows the replacement fails while any handle is open, and a
+    status poll reading in a loop exhausted the writer's retries on the
+    Windows runner (`test_a_reader_never_observes_a_partial_document`, main
+    `e7aa317`). Reading under the write lock makes that impossible on any
+    platform, and this test proves the serialisation without Windows: a
+    read started while the lock is held does not return until it is
+    released.
+    """
+    preferences = real_preferences
+    assert preferences.store_many({"anthropic_workspace_id": OLD_WORKSPACE})
+
+    started = threading.Event()
+    finished = threading.Event()
+    result = {}
+
+    def read():
+        started.set()
+        result["data"] = preferences.load()
+        finished.set()
+
+    with preferences._write_lock:
+        reader = threading.Thread(target=read, name="blocked-reader", daemon=True)
+        reader.start()
+        assert started.wait(JOIN_TIMEOUT)
+        assert not finished.wait(0.2), "a read went ahead while a write held the lock"
+    reader.join(timeout=JOIN_TIMEOUT)
+    assert not reader.is_alive(), "the reader never returned after the lock was released"
+    assert result["data"].get("anthropic_workspace_id") == OLD_WORKSPACE
+
+
 def test_the_write_lock_is_a_leaf_and_can_deadlock_with_nothing():
     """Lock order is `_gate` -> `_runtime_downgrade_lock` -> the preference
     lock, never the reverse.

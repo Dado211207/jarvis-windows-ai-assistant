@@ -194,14 +194,26 @@ def _path_or_none() -> Optional[Path]:
 
 
 def load() -> Dict[str, Any]:
-    """Everything saved, filtered to the allowlist. Never raises."""
+    """Everything saved, filtered to the allowlist. Never raises.
+
+    The read happens under `_write_lock`. On Windows an open read handle
+    makes the writer's `replace` fail with a sharing violation, and the
+    read itself fails while the replace is in flight; a status poll reading
+    in a loop could exhaust the writer's retries, so a save the user made
+    reported failure, and the reader briefly saw "nothing saved" and fell
+    back to defaults. Serialising readers in this process with writers
+    removes both. The lock stays a leaf: nothing else is taken under it.
+    Readers in other processes (the tray, the window) only read rarely,
+    and `_replace_atomically`'s retries still cover them.
+    """
     path = _path_or_none()
     if path is None:
         return {}
     try:
-        if not path.exists():
-            return {}
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        with _write_lock:
+            if not path.exists():
+                return {}
+            raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001 — a corrupt file is "nothing saved"
         # A JSONDecodeError quotes the offending document, and this file
         # holds the workspace ID. An OSError quotes the full path.
