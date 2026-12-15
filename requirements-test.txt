@@ -23,4 +23,6 @@
 # push-to-talk test, whose fake capture device is a Chromium launch flag.
 #
 playwright>=1.48.0
-axe-playwright-python>=0.1.8
+# Pinned exactly: the package bundles axe-core, and an unpinned newer
+# axe-core added a rule that turned CI red with no code change (PR #21).
+axe-playwright-python==0.1.10

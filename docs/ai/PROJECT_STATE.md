@@ -337,14 +337,17 @@ in `docs/survivor-and-teardown-investigation.md`.
 - **`main` was red on `01dd3d2`** because of #144: two of the six
   post-merge jobs failed and no installer artifact exists for that
   commit. Later `main` runs were green; #144 itself remains open.
-- **Remaining Coding Workspace gaps after #21:** `git cat-file -p
-  <object-id>` can still print a protected file if the model knows its
-  object id; `git config --global --list` stays automatic and tokens in
-  `insteadOf` URLs are only partly redacted; `git stash drop`/`clear`
-  ask rather than being blocked; approved commands are not sandboxed.
-- **`axe-playwright-python` is unpinned** in `requirements-test.txt`, so
-  a new axe-core release can turn CI red with no code change, as it did
-  on the first run of PR #21 (now merged).
+- **Gaps closed after #21:** `git cat-file` printing an object and any
+  `git config` listing now ask; `git stash drop`/`clear` are blocked; a
+  timed-out tool is not started again while its abandoned run is still
+  going, and the timeout message says it may still finish;
+  `axe-playwright-python` is pinned to 0.1.10. The coding task history
+  is read and written under one lock, so a Windows read can no longer
+  overlap a replace and show a running task as missing, and two saves can
+  no longer drop each other's changes.
+- **Still open:** approved Coding Workspace commands are not sandboxed,
+  and a timed-out handler's own side effects can still happen after the
+  timeout (Python cannot stop the thread).
 
 ## Durable constraints
 

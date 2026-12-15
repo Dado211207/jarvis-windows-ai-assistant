@@ -297,3 +297,62 @@ def test_orphaned_handler_result_is_never_observed_after_timeout():
     assert finished.wait(timeout=3.0), "background thread never completed"
     # The already-returned result is unaffected by the late completion.
     assert result["data"]["timed_out"] is True
+
+
+def test_a_timed_out_tool_is_not_started_again_while_it_still_runs():
+    """A timeout stops the wait, not the handler. Starting the same tool
+    again while the first run is still going would repeat its side effect
+    (a second note, a second app window), and the user had only been told
+    the first one timed out."""
+    import threading
+
+    reg = ToolRegistry()
+    release = threading.Event()
+    runs = []
+
+    def slow(**kwargs):
+        runs.append(1)
+        release.wait(10)
+        return {"success": True, "message": "done", "data": None}
+
+    reg.register(_make_hanging_def("slow_side_effect", timeout_seconds=0.1), slow)
+    try:
+        first = reg.execute("slow_side_effect")
+        assert first["data"]["timed_out"] is True
+        assert first["data"]["may_still_complete"] is True
+        assert "background" in first["message"].lower()
+
+        again = reg.execute("slow_side_effect")
+        approved_again = reg.execute_approved("slow_side_effect")
+        assert again["success"] is False and again["data"]["still_running"] is True
+        assert approved_again["data"]["still_running"] is True
+        assert "slow_side_effect" not in again["message"]
+        assert len(runs) == 1, "the handler was started a second time while still running"
+    finally:
+        release.set()
+
+    import time
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and reg._busy_result("slow_side_effect") is not None:
+        time.sleep(0.01)
+    assert reg._busy_result("slow_side_effect") is None
+
+    release.clear()
+    release.set()
+    after = reg.execute("slow_side_effect")
+    assert after["success"] is True
+    assert len(runs) == 2
+
+
+def test_a_timeout_in_one_tool_does_not_block_another():
+    import threading
+
+    reg = ToolRegistry()
+    release = threading.Event()
+    reg.register(_make_hanging_def("stuck", timeout_seconds=0.1), lambda **kw: release.wait(10))
+    reg.register(_make_def("other"), lambda: {"success": True, "message": "ok", "data": None})
+    try:
+        assert reg.execute("stuck")["data"]["timed_out"] is True
+        assert reg.execute("other")["success"] is True
+    finally:
+        release.set()
