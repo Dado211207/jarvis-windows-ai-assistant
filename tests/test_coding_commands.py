@@ -414,3 +414,51 @@ def test_a_git_read_limited_to_named_files_or_names_stays_automatic(argv):
 ])
 def test_a_line_range_on_a_protected_file_is_blocked(argv):
     assert tier(argv) is CommandTier.BLOCKED
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "cat-file", "-p", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"],
+    ["git", "cat-file", "blob", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"],
+    ["git", "cat-file", "--batch"],
+    ["git", "cat-file", "-p", "HEAD"],
+    ["git", "config", "--list"],
+    ["git", "config", "-l"],
+    ["git", "config", "--global", "--list"],
+    ["git", "config", "--show-origin", "--list"],
+    ["git", "config", "--get-regexp", "url"],
+    ["git", "config", "--get-all", "credential.helper"],
+    ["git", "config", "--get-urlmatch", "http", "https://example.com"],
+    ["git", "config", "list"],
+    ["git", "config", "get", "--all", "credential.helper"],
+    ["git", "config", "get", "--regexp", "url"],
+])
+def test_git_reads_that_can_print_a_secret_by_id_or_listing_ask(argv):
+    """`cat-file -p <id>` prints whatever blob the id names, a protected
+    file's included; a config listing can print a token kept in a URL."""
+    assert tier(argv) is CommandTier.APPROVAL, " ".join(argv)
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "cat-file", "-t", "HEAD"],
+    ["git", "cat-file", "-s", "HEAD"],
+    ["git", "cat-file", "-e", "HEAD"],
+    ["git", "cat-file", "-p", "HEAD:src/app.py"],
+    ["git", "config", "user.name"],
+    ["git", "config", "--global", "user.email"],
+])
+def test_git_metadata_and_named_reads_stay_automatic(argv):
+    assert tier(argv) is CommandTier.AUTO, " ".join(argv)
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "stash", "drop"],
+    ["git", "stash", "drop", "stash@{0}"],
+    ["git", "stash", "clear"],
+])
+def test_git_stash_that_deletes_stashed_work_is_blocked(argv):
+    assert tier(argv) is CommandTier.BLOCKED, " ".join(argv)
+
+
+def test_other_git_stash_verbs_still_ask():
+    assert tier(["git", "stash"]) is CommandTier.APPROVAL
+    assert tier(["git", "stash", "pop"]) is CommandTier.APPROVAL

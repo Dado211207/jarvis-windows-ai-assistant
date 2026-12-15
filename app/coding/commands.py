@@ -183,6 +183,22 @@ GIT_CONFIG_WRITES = frozenset({
     "--rename-section", "--remove-section",
 })
 
+# `git config` reads that print many values at once. A global or system
+# configuration can hold a token inside a URL (`url.<x>.insteadOf`) or a
+# credential helper's arguments, and redaction of arbitrary values is
+# best-effort, so a listing asks; reading one named key stays automatic.
+GIT_CONFIG_LISTINGS = frozenset({
+    "-l", "--list", "--get-regexp", "--get-all", "--get-urlmatch",
+    "list",
+})
+
+# `git cat-file` options that print only an object's type, size or
+# existence. Anything else prints the object itself.
+GIT_CAT_FILE_METADATA = frozenset({"-t", "-s", "-e", "--batch-check"})
+
+# `git stash` verbs that destroy stashed work outright.
+GIT_STASH_DESTRUCTIVE = frozenset({"drop", "clear"})
+
 # Package-manager subcommands that install, i.e. execute third-party code.
 INSTALL_SUBCOMMANDS = frozenset({
     "install", "i", "add", "ci", "update", "upgrade", "remove", "uninstall",
@@ -474,6 +490,11 @@ def _shows_file_content(subcommand: str, args: Sequence[str]) -> bool:
         return False
     if subcommand in ("diff", "show"):
         return True
+    if subcommand == "cat-file":
+        # `git cat-file -p <object-id>` prints whatever blob that id names,
+        # a protected file's included, and an id is not a path the
+        # protected-file engine can see.
+        return not any(o in GIT_CAT_FILE_METADATA for o in options)
     if subcommand in ("log", "whatchanged"):
         return any(
             o in GIT_LOG_PATCH_OPTIONS or o.startswith("-L") or o.startswith("--word-diff")
@@ -660,6 +681,22 @@ def _classify_git(rest: Sequence[str]) -> Verdict:
                 "so it needs your approval.",
                 RiskLevel.SENSITIVE,
             )
+        positional = [a for a in args if not a.startswith("-")]
+        if (
+            any(a.split("=", 1)[0] in GIT_CONFIG_LISTINGS for a in args if a.startswith("-"))
+            or (positional and positional[0] in GIT_CONFIG_LISTINGS)
+            or (positional and positional[0] == "get"
+                and any(a in ("--all", "--regexp", "--url") or a.startswith("--url=")
+                        for a in args))
+        ):
+            return Verdict(
+                CommandTier.APPROVAL,
+                "Listing Git configuration can print a token stored in a URL or a "
+                "credential helper, so it needs your approval. Reading one named "
+                "setting does not.",
+                RiskLevel.SENSITIVE,
+                disclosure={"git": "config", "may_show_credentials": True},
+            )
         return Verdict(CommandTier.AUTO, "Reads a Git configuration value.", RiskLevel.READ_ONLY)
 
     if subcommand == "symbolic-ref":
@@ -672,6 +709,14 @@ def _classify_git(rest: Sequence[str]) -> Verdict:
                 RiskLevel.SENSITIVE,
             )
         return Verdict(CommandTier.AUTO, "Reads a symbolic reference.", RiskLevel.READ_ONLY)
+
+    if subcommand == "stash" and args and args[0] in GIT_STASH_DESTRUCTIVE:
+        return Verdict(
+            CommandTier.BLOCKED,
+            f"'git stash {args[0]}' deletes stashed work for good. JARVIS never "
+            "discards work that is not its own.",
+            RiskLevel.BLOCKED,
+        )
 
     if subcommand == "stash":
         # Stashing moves the user's uncommitted work somewhere they did not
@@ -870,6 +915,7 @@ def describe_matrix() -> List[dict]:
                 "any command reaching the network, including npm view / outdated",
                 "creating a branch, or git diff/log/show with --output or --ext-diff",
                 "git diff / show / log -p across the whole repository",
+                "git cat-file printing an object, and listing git config",
                 "any development tool not declared by the project",
                 "any program JARVIS does not recognise",
             ],
@@ -882,6 +928,7 @@ def describe_matrix() -> List[dict]:
             "examples": [
                 "PowerShell, cmd, bash and every other shell",
                 "git push / merge / rebase / reset / clean / checkout / clone / remote update",
+                "git stash drop / clear",
                 "git show or diff naming a protected file such as .env",
                 "registry, services, scheduled tasks, firewall, defender",
                 "taskkill and other process control",
