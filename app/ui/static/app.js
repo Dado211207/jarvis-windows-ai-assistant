@@ -984,7 +984,7 @@ function setPttState(state, message) {
   if (btn) {
     const recording = state === PTT_STATE.LISTENING;
     btn.setAttribute("aria-label",
-      recording ? "Push to talk: stop recording" : "Push to talk: start recording");
+      recording ? "Speak: push to talk, stop recording" : "Speak: push to talk, start recording");
     // The state a screen reader is given. The colour change below is the
     // same fact for everybody else, and `.btn-voice[aria-pressed="true"]`
     // adds a third, colour-independent signal in the label itself.
