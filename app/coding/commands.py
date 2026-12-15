@@ -38,6 +38,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, List, Optional, Sequence
 
+from pathlib import PurePosixPath
+
+from app.coding.workspace import is_protected
 from app.core.models import RiskLevel
 
 
@@ -142,9 +145,43 @@ GIT_BLOCKED = frozenset({
 # turn each of them into something §6 forbids: changing where the
 # repository points, and deleting a branch.
 GIT_REMOTE_MUTATIONS = frozenset({"add", "set-url", "remove", "rm", "rename", "prune",
-                                  "set-branches", "set-head"})
+                                  "set-branches", "set-head",
+                                  # `git remote update` is a fetch from every
+                                  # remote, and `fetch` is blocked.
+                                  "update"})
+# Matched case-sensitively against the raw argument: `-c` copies a branch
+# and `-C` force-copies over an existing one, which is the same distinction
+# as `-d` and `-D`, and lower-casing the argv used to erase it.
 GIT_BRANCH_DESTRUCTIVE = frozenset({"-d", "-D", "--delete", "-m", "-M", "--move",
-                                    "--force", "-f", "-u", "--set-upstream-to"})
+                                    "-C", "--force", "-f", "-u", "--set-upstream-to"})
+
+# `git branch` options that only shape a listing. Anything else — and any
+# bare name, which *creates* a branch — is not a read.
+GIT_BRANCH_LIST_FLAGS = frozenset({
+    "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list",
+    "--show-current", "--color", "--no-color", "--column", "--no-column",
+    "-i", "--ignore-case", "--omit-empty",
+})
+# Listing options whose value is a commit or a pattern, so the positional
+# argument after them is a filter rather than the name of a new branch.
+GIT_BRANCH_FILTER_FLAGS = frozenset({
+    "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+})
+
+# Options that turn an otherwise read-only Git command into something that
+# writes a file, runs a program the repository's configuration names, or
+# reads outside the repository. `git diff --output=x` writes x; `--ext-diff`
+# and `--textconv` run external programs; `--no-index` compares arbitrary
+# paths, including ones outside the project boundary.
+GIT_UNSAFE_READ_OPTIONS = ("--output", "--ext-diff", "--textconv", "--no-index",
+                           "--open-files-in-pager", "--exec")
+
+# `git config` verbs (the newer subcommand form) and flags that write.
+GIT_CONFIG_WRITES = frozenset({
+    "set", "unset", "edit", "rename-section", "remove-section", "replace-all",
+    "-e", "--edit", "--add", "--unset", "--unset-all", "--replace-all",
+    "--rename-section", "--remove-section",
+})
 
 # Package-manager subcommands that install, i.e. execute third-party code.
 INSTALL_SUBCOMMANDS = frozenset({
@@ -365,8 +402,10 @@ def classify(
             disclosure={"network": True, "argv": list(argv)},
         )
 
-    # Version queries are the one genuinely inert family.
-    if rest and rest[-1] in ("--version", "-v", "-V", "--help", "-h"):
+    # Version queries are the one genuinely inert family — but only as the
+    # whole command. `python build.py --version` runs build.py, and checking
+    # only the last argument made any script automatic by appending a flag.
+    if len(rest) == 1 and rest[0] in ("--version", "-v", "-V", "--help", "-h"):
         return Verdict(
             CommandTier.AUTO,
             "A version or help query, which changes nothing.",
@@ -382,12 +421,104 @@ def classify(
     )
 
 
+def _protected_argument(args: Sequence[str]) -> Optional[str]:
+    """A Git argument that names a protected file, as a pathspec or as
+    `<rev>:<path>`, or None.
+
+    `git show HEAD:.env` prints the committed file. Coding Workspace never
+    reads a protected file directly, and Git must not be the way around
+    that: the output goes to the model, the task record and the screen.
+    """
+    for raw in args:
+        if not raw or raw.startswith("-"):
+            continue
+        candidate = raw.split(":", 1)[1] if ":" in raw else raw
+        candidate = candidate.replace("\\", "/").strip()
+        while candidate.startswith("./"):
+            candidate = candidate[2:]
+        if not candidate or candidate in (".", ".."):
+            continue
+        if is_protected(PurePosixPath(candidate)) is not None:
+            return raw
+    return None
+
+
+def _unsafe_read_option(args: Sequence[str]) -> Optional[str]:
+    for raw in args:
+        lowered = raw.lower()
+        for option in GIT_UNSAFE_READ_OPTIONS:
+            if lowered == option or lowered.startswith(option + "="):
+                return raw
+    return None
+
+
+def _read_only(subcommand: str, reason: str, args: Sequence[str]) -> Verdict:
+    """AUTO for a Git read, unless an argument makes it something else."""
+    protected = _protected_argument(args)
+    if protected is not None:
+        return Verdict(
+            CommandTier.BLOCKED,
+            f"'git {subcommand}' would show a protected file ({protected}). JARVIS "
+            "never reads those, directly or through Git.",
+            RiskLevel.BLOCKED,
+        )
+    unsafe = _unsafe_read_option(args)
+    if unsafe is not None:
+        return Verdict(
+            CommandTier.APPROVAL,
+            f"'{unsafe}' makes 'git {subcommand}' write a file, run another program "
+            "or read outside the project, so it needs your approval.",
+            RiskLevel.SENSITIVE,
+            disclosure={"git": subcommand, "option": unsafe},
+        )
+    return Verdict(CommandTier.AUTO, reason, RiskLevel.READ_ONLY)
+
+
+def _classify_git_branch(raw_args: Sequence[str]) -> Verdict:
+    destructive = [a for a in raw_args if a in GIT_BRANCH_DESTRUCTIVE
+                   or a.split("=", 1)[0] in ("--set-upstream-to",)]
+    if destructive:
+        return Verdict(
+            CommandTier.BLOCKED,
+            f"'git branch {destructive[0]}' can delete, move or overwrite a branch. "
+            "JARVIS creates a task branch and never removes or renames one of yours.",
+            RiskLevel.BLOCKED,
+        )
+    listing = any(a in ("-l", "--list") for a in raw_args)
+    previous = ""
+    for arg in raw_args:
+        option = arg.split("=", 1)[0]
+        if arg.startswith("-"):
+            if (
+                option not in GIT_BRANCH_LIST_FLAGS
+                and option not in GIT_BRANCH_FILTER_FLAGS
+                and not option.startswith(("--sort", "--format", "--abbrev"))
+            ):
+                return Verdict(
+                    CommandTier.APPROVAL,
+                    f"'git branch {arg}' changes branches rather than listing them, "
+                    "so it needs your approval.",
+                    RiskLevel.SENSITIVE,
+                    disclosure={"git": "branch", "option": arg},
+                )
+        elif not listing and previous not in GIT_BRANCH_FILTER_FLAGS:
+            return Verdict(
+                CommandTier.APPROVAL,
+                f"'git branch {arg}' creates a branch. JARVIS asks before it does that.",
+                RiskLevel.SENSITIVE,
+                disclosure={"git": "branch", "creates": arg},
+            )
+        previous = option
+    return Verdict(CommandTier.AUTO, "Lists branches.", RiskLevel.READ_ONLY)
+
+
 def _classify_git(rest: Sequence[str]) -> Verdict:
     if not rest:
         return Verdict(CommandTier.APPROVAL, "A bare 'git' does nothing useful.", RiskLevel.SENSITIVE)
 
     subcommand = rest[0].lower()
-    args = [a.lower() for a in rest[1:]]
+    raw_args = [str(a) for a in rest[1:]]
+    args = [a.lower() for a in raw_args]
 
     if subcommand in GIT_BLOCKED:
         return Verdict(
@@ -402,21 +533,21 @@ def _classify_git(rest: Sequence[str]) -> Verdict:
             return Verdict(
                 CommandTier.BLOCKED,
                 f"'git remote {args[0]}' changes where this repository pushes and "
-                "pulls from. JARVIS does not alter remotes.",
+                "pulls from, or contacts it. JARVIS does not alter or fetch remotes.",
                 RiskLevel.BLOCKED,
+            )
+        if args and args[0] == "show" and "-n" not in args:
+            return Verdict(
+                CommandTier.APPROVAL,
+                "'git remote show' contacts the remote unless it is given -n, so it "
+                "needs your approval.",
+                RiskLevel.SENSITIVE,
+                disclosure={"network": True},
             )
         return Verdict(CommandTier.AUTO, "Lists the configured remotes.", RiskLevel.READ_ONLY)
 
     if subcommand == "branch":
-        destructive = [a for a in args if a in GIT_BRANCH_DESTRUCTIVE]
-        if destructive:
-            return Verdict(
-                CommandTier.BLOCKED,
-                f"'git branch {destructive[0]}' can delete or move a branch. JARVIS "
-                "creates a task branch and never removes or renames one of yours.",
-                RiskLevel.BLOCKED,
-            )
-        return Verdict(CommandTier.AUTO, "Lists branches.", RiskLevel.READ_ONLY)
+        return _classify_git_branch(raw_args)
 
     if subcommand == "worktree":
         # Adding a worktree is how isolation happens; removing one could
@@ -430,13 +561,35 @@ def _classify_git(rest: Sequence[str]) -> Verdict:
         )
 
     if subcommand == "config":
-        if "--unset" in args or any(not a.startswith("-") for a in args[1:]):
+        if any(a in GIT_CONFIG_WRITES for a in args) or len(
+            [a for a in args if not a.startswith("-")]
+        ) > 1:
             return Verdict(
                 CommandTier.APPROVAL,
                 "Changing Git configuration needs your approval.",
                 RiskLevel.SENSITIVE,
             )
+        # `--file` and `--blob` read a configuration from anywhere, and an
+        # INI-shaped credentials file outside the project prints perfectly.
+        if any(a.split("=", 1)[0] in ("-f", "--file", "--blob") for a in args):
+            return Verdict(
+                CommandTier.APPROVAL,
+                "Reading a configuration file by path can read outside the project, "
+                "so it needs your approval.",
+                RiskLevel.SENSITIVE,
+            )
         return Verdict(CommandTier.AUTO, "Reads a Git configuration value.", RiskLevel.READ_ONLY)
+
+    if subcommand == "symbolic-ref":
+        positional = [a for a in raw_args if not a.startswith("-")]
+        if len(positional) > 1 or any(a in ("-d", "--delete", "-m") for a in args):
+            return Verdict(
+                CommandTier.APPROVAL,
+                "'git symbolic-ref' with a target changes what a reference points "
+                "to, so it needs your approval.",
+                RiskLevel.SENSITIVE,
+            )
+        return Verdict(CommandTier.AUTO, "Reads a symbolic reference.", RiskLevel.READ_ONLY)
 
     if subcommand == "stash":
         # Stashing moves the user's uncommitted work somewhere they did not
@@ -449,7 +602,7 @@ def _classify_git(rest: Sequence[str]) -> Verdict:
         )
 
     if subcommand in GIT_READ_ONLY:
-        return Verdict(CommandTier.AUTO, f"'git {subcommand}' only reads.", RiskLevel.READ_ONLY)
+        return _read_only(subcommand, f"'git {subcommand}' only reads.", raw_args)
 
     if subcommand in ("add", "commit"):
         return Verdict(
@@ -465,6 +618,17 @@ def _classify_git(rest: Sequence[str]) -> Verdict:
         f"'git {subcommand}' is not a read-only Git command, so it needs approval.",
         RiskLevel.SENSITIVE,
     )
+
+
+# Package-manager subcommands answered from the local install alone.
+PACKAGE_LOCAL_READS = {
+    "npm": frozenset({"list", "ls", "why"}),
+    "pnpm": frozenset({"list", "ls", "why"}),
+    "yarn": frozenset({"list", "why"}),
+    # bun: none. `bun pm` mixes reads and writes under one verb.
+    "pip": frozenset({"list", "show", "freeze"}),
+    "pip3": frozenset({"list", "show", "freeze"}),
+}
 
 
 LOCKFILE_FOR = {
@@ -555,11 +719,38 @@ def _classify_package_manager(program: str, rest: Sequence[str]) -> Verdict:
             },
         )
 
-    if subcommand in ("list", "ls", "outdated", "why", "view", "show", "--version"):
+    if subcommand == "--version" and len(rest) == 1:
+        return Verdict(
+            CommandTier.AUTO,
+            "A version query, which changes nothing.",
+            RiskLevel.READ_ONLY,
+        )
+
+    # Only queries answered from what is already on disk. `npm view`,
+    # `npm show` (an alias of view) and every `outdated` ask the registry,
+    # which is a network request, so they are not reads in the sense this
+    # tier means.
+    local_reads = PACKAGE_LOCAL_READS.get(program, frozenset())
+    lowered = [a.lower() for a in rest[1:]]
+    if (
+        subcommand in local_reads
+        and not _network_flag(rest)
+        and not any(a in ("-o", "--outdated") for a in lowered)
+    ):
         return Verdict(
             CommandTier.AUTO,
             f"'{program} {subcommand}' only reports what is already installed.",
             RiskLevel.READ_ONLY,
+        )
+
+    if subcommand in ("outdated", "view", "show", "info", "search"):
+        return Verdict(
+            CommandTier.APPROVAL,
+            f"'{program} {subcommand}' asks the package registry over the network, "
+            "so it needs your approval.",
+            RiskLevel.SENSITIVE,
+            disclosure={"network": True, "argv": [program] + list(rest),
+                        "registry": _registry_for(program, rest)},
         )
 
     return Verdict(
@@ -578,10 +769,10 @@ def describe_matrix() -> List[dict]:
             "tier": "auto",
             "label": "Automatic",
             "examples": [
-                "git status / diff / log / branch",
+                "git status / diff / log, and listing branches",
                 "an exact command already approved in this task",
-                "tool --version",
-                "npm ls / outdated",
+                "tool --version (as the whole command)",
+                "npm ls / why, pip list / show",
             ],
             "why": "Read-only, or an exact command already approved by the user.",
         },
@@ -593,7 +784,8 @@ def describe_matrix() -> List[dict]:
                 "npm / pnpm / yarn / pip install, add, update, remove",
                 "npx and anything that can download code",
                 "git add / commit / config change / stash",
-                "any command reaching the network",
+                "any command reaching the network, including npm view / outdated",
+                "creating a branch, or git diff/log/show with --output or --ext-diff",
                 "any development tool not declared by the project",
                 "any program JARVIS does not recognise",
             ],
@@ -605,7 +797,8 @@ def describe_matrix() -> List[dict]:
             "label": "Blocked outright",
             "examples": [
                 "PowerShell, cmd, bash and every other shell",
-                "git push / merge / rebase / reset / clean / checkout / clone",
+                "git push / merge / rebase / reset / clean / checkout / clone / remote update",
+                "git show or diff naming a protected file such as .env",
                 "registry, services, scheduled tasks, firewall, defender",
                 "taskkill and other process control",
                 "curl, wget, ssh, scp, nmap and network reach",

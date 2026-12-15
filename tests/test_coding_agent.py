@@ -657,3 +657,32 @@ def test_terminal_task_state_stops_its_preview(tmp_path, task_env):
     result = task_runner.run()
     assert result.state is LoopState.COMPLETED
     assert stopped == ["task completed"]
+
+
+def test_a_model_proposed_git_branch_waits_and_never_runs_when_declined(
+    tmp_path, task_env, monkeypatch,
+):
+    """`git branch <name>` creates a branch. It used to be classified as a
+    read, so a model could create one without the user ever seeing it."""
+    from app.coding import runner as runner_module
+
+    ran = []
+    real_run = runner_module.run
+
+    def recording(argv, cwd, display_cwd, **kwargs):
+        ran.append([str(a) for a in argv])
+        return real_run(argv, cwd, display_cwd, **kwargs)
+
+    monkeypatch.setattr(runner_module, "run", recording)
+
+    root = fx.vite_react_ts(tmp_path / "project")
+    runner, context, provider = task_env(root, [
+        turn({"action": "run_command", "argv": ["git", "branch", "model-made"]}),
+        turn({"action": "finish_task", "summary": "carried on"}),
+    ])
+    first = runner.run()
+    assert first.state is LoopState.AWAITING_APPROVAL
+    assert first.approval["detail"]["argv"] == ["git", "branch", "model-made"]
+
+    runner.approve(False)
+    assert ["git", "branch", "model-made"] not in ran
