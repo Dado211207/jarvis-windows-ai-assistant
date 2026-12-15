@@ -1,21 +1,30 @@
 # Security
 
-JARVIS is a private, local-first, single-user personal project. It is not
-a public service and does not accept external vulnerability reports in
-the usual open-source sense — there is one intended user, running it on
-their own machine.
+JARVIS is a local-first, single-user desktop assistant: one person,
+running it on their own machine. It is not a hosted service. Its source
+repository is publicly visible on GitHub, so anything written in an issue
+or pull request here is public too.
 
 ## Summary
 
 - The API binds to `127.0.0.1` only, by default, and changing that
   requires explicit approval and a security review (see `CLAUDE.md`).
-- The language model never directly executes anything. Every action goes
-  through a fixed policy engine (`app/core/policy.py`) before it can run;
-  see `docs/THREAT_MODEL.md` for the full pipeline.
-- Destructive capabilities (arbitrary shell execution, credential access,
-  mass file deletion, registry/service changes, and more) are not
-  implemented at all — not sandboxed, not gated, simply absent. See
-  CLAUDE.md's "Do NOT implement" list.
+- In chat, the language model never directly executes anything. Every
+  action goes through a fixed policy engine (`app/core/policy.py`) before
+  it can run; see `docs/THREAT_MODEL.md` for the full pipeline.
+- **Coding Workspace is the one place model output becomes an action.**
+  There the model proposes schema-checked steps (read a file, propose a
+  patch, run a command) inside a folder the user chose. Each command is
+  classified by `app/coding/commands.py` as automatic (genuine reads),
+  approval-required, or blocked; it runs as an argument list with
+  `shell=False`, never as a shell line. A command the user **approves**
+  — a project's test or build script, a package install — runs with the
+  user's own privileges and is **not sandboxed**: approving it means
+  trusting that project's code.
+- Destructive capabilities outside that gate (arbitrary shell execution,
+  credential access, mass file deletion, registry/service changes, and
+  more) are not implemented at all. See CLAUDE.md's "Do NOT implement"
+  list.
 - **Secrets live in the OS credential store, not in a file.** In the
   packaged Windows product every API key is held in Windows Credential
   Manager through `app/core/credentials.py` — Anthropic, ElevenLabs and
@@ -44,8 +53,13 @@ read that before assuming a guarantee this file doesn't make explicit.
 
 ## If you find a problem
 
-Since this is a private single-user project: open an issue (or, if it's
-sensitive, fix it directly) rather than following a public disclosure
-process built for a multi-user service. If a real gap doesn't already
-appear in `docs/THREAT_MODEL.md`, treat the missing documentation itself
-as part of the bug.
+An ordinary bug, or a documentation gap, can be an ordinary issue. If a
+real gap doesn't already appear in `docs/THREAT_MODEL.md`, treat the
+missing documentation itself as part of the bug.
+
+**Do not put the details of a security weakness in a public issue,
+comment or pull request**, because this repository is public. Open an
+issue that says only that you have a security report, with no details,
+and the maintainer will arrange a private way to receive it. There is no
+dedicated private reporting channel yet; that is a known gap, not an
+invitation to disclose publicly.

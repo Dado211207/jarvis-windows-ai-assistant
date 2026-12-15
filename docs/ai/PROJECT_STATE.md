@@ -1,6 +1,6 @@
 # Project state
 
-> **Aktuelni presjek, 12. oktobar 2026:** PR #20 za redizajn interfejsa je spojen u `main` kao `5dc51e64`. Odjeljak ispod koji ga naziva otvorenim draftom je istorijski. Za trenutni pregled i redosljed nastavka čitaj [PROJECT_HANDOFF.md](../PROJECT_HANDOFF.md), zatim provjeri najnoviji `main` i PR-ove.
+> **Current snapshot, 15 December 2026:** PR #21 (Coding Workspace command consent, speech-model install safety, Speak button accessible name) is merged into `main` as `e7aa317`. PR #20 (interface redesign) was merged earlier as `5dc51e64`. Sections below that describe either as open or draft are historical. For the order of further work read [PROJECT_HANDOFF.md](../PROJECT_HANDOFF.md), then check the latest `main` and open PRs on GitHub — this file can go stale.
 
 This is a public, tracked orientation file, not cross-session memory. This file is
 not authorization. Code and current user instructions take precedence if it becomes
@@ -22,11 +22,30 @@ separate safe Coding Workspace for the owner's own repositories.
 
 ## Active work
 
-### Interface redesign — `claude/jarvis-interface-redesign`
+### Coding command consent and speech-model install safety — MERGED (#21)
+
+- Branch: `fix/coding-command-and-model-install-safety`, squash-merged as
+  `e7aa317` on 2026-12-15. PR CI 6/6 green on its final head `3b7fa25`.
+- Coding Workspace: commands that create branches, change Git
+  configuration, reach the network, write a file through a diff option,
+  or print a whole-repository diff now ask; reading a protected file
+  through Git (`git show HEAD:.env`, `git log -L1,5:.env`) is blocked; a
+  version query is automatic only as a whole command. Genuine reads stay
+  automatic, and `git_inspect`'s diff (protected files left out) remains
+  the automatic way to see changes.
+- Speech model: an incomplete Hugging Face listing installs nothing;
+  downloads are pinned to the listed commit; staging is promoted by
+  rename and an existing model is restored if anything fails.
+- Speak button: accessible name now starts with its visible word
+  (WCAG 2.5.3); a newer axe-core in CI had started reporting it.
+- Not verified: a live Hugging Face download, and anything on a physical
+  Windows PC.
+
+### Interface redesign — `claude/jarvis-interface-redesign` — MERGED (#20)
 
 - Base: `main` at `01dd3d2aa13b124f388778d3dc9f0061575564d1`
-- State: **Draft, open, unmerged.** Not built, not installed, not offered
-  to the owner.
+- State: squash-merged as `5dc51e64` (#20). The notes below were written
+  while it was a draft and are kept as its record.
 - A polished dark pass over the existing cyan token set — this was an
   elevation, not a repaint: `--accent: #00d4ff` and the full token system
   already existed.
@@ -315,9 +334,17 @@ in `docs/survivor-and-teardown-investigation.md`.
   exited 0 with the session released — but at **n=1 per arm**, against a
   defect intermittent at roughly one run in five. **Suggestive, not
   solved.** `engine.py` is untouched.
-- **`main` is currently red** because of #144: two of the six post-merge
-  jobs on `01dd3d2` failed, and the installer artifact upload was skipped
-  by that failure, so no installer artifact exists for that commit.
+- **`main` was red on `01dd3d2`** because of #144: two of the six
+  post-merge jobs failed and no installer artifact exists for that
+  commit. Later `main` runs were green; #144 itself remains open.
+- **Remaining Coding Workspace gaps after #21:** `git cat-file -p
+  <object-id>` can still print a protected file if the model knows its
+  object id; `git config --global --list` stays automatic and tokens in
+  `insteadOf` URLs are only partly redacted; `git stash drop`/`clear`
+  ask rather than being blocked; approved commands are not sandboxed.
+- **`axe-playwright-python` is unpinned** in `requirements-test.txt`, so
+  a new axe-core release can turn CI red with no code change, as it did
+  on the first run of PR #21 (now merged).
 
 ## Durable constraints
 

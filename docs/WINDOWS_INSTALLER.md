@@ -81,6 +81,13 @@ most recent successful run.
 5. If they differ, **stop**. Do not run the file. Delete it and download
    it again.
 
+   A match shows that the file was not damaged on the way; it does not
+   show who built it. The sidecar travels in the same zip as the
+   installer, so anyone able to replace one could replace both. The
+   value printed in the build step's log, on the GitHub run page itself,
+   is the stronger comparison. Only a code signature would identify the
+   publisher, and these builds are unsigned.
+
 > ### A checksum belongs to one build, not to a version
 >
 > **Never check an installer against a hash from a different run.** Inno
